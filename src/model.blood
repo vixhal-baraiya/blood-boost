@@ -1,0 +1,180 @@
+namespace bloodboost
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Objective {
+    SquaredError
+    Logistic
+}
+
+pub struct Params {
+    pub objective: Objective = .SquaredError
+    pub rounds: u64 = 100
+    pub max_bin: u64 = 256
+    /// The starting prediction (a probability for logistic). The mean label when absent.
+    pub base_score: Option<f64> = .None
+    pub tree: TreeParams = TreeParams {}
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub format: str
+    pub version: u64
+    pub objective: Objective
+    pub base_margin: f32
+    pub features: Vec<str>
+    pub trees: Vec<Tree>
+}
+
+const FORMAT: str = "bloodboost"
+const VERSION: u64 = 1
+
+priv fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(- std.f32.max(x, -88.7)))
+}
+
+/// Turns a raw sum of leaves into a prediction.
+pub fn Objective.transform(o: Objective, margin: f32) -> f32 {
+    match o {
+        .SquaredError => margin
+        .Logistic => sigmoid(margin)
+    }
+}
+
+priv fn Objective.margin_of(o: Objective, score: f64) -> f32 {
+    match o {
+        .SquaredError => score.to_f32()
+        .Logistic => {
+            let p = std.f64.clamp(score, 0.000001, 0.999999)
+            std.f64.ln(p / (1.0 - p)).to_f32()
+        }
+    }
+}
+
+priv fn Objective.grad(o: Objective, margin: f32, y: f32) -> Grad {
+    match o {
+        .SquaredError => Grad { g: margin - y, h: 1.0 }
+        .Logistic => {
+            let p = sigmoid(margin)
+            Grad { g: p - y, h: std.f32.max(p * (1.0 - p), 1e-16) }
+        }
+    }
+}
+
+/// The training metric's name and value: RMSE, or log loss.
+pub fn Objective.metric(o: Objective, preds: [f32], labels: [f32]) -> (str, f64) {
+    let total: f64 = 0.0
+    for i in 0..labels.len() {
+        let p = preds[i].to_f64()
+        let y = labels[i].to_f64()
+        total += match o {
+            .SquaredError => (p - y) * (p - y)
+            .Logistic => {
+                let q = std.f64.clamp(p, 1e-16, 1.0 - 1e-16)
+                (y - 1.0) * std.f64.ln(1.0 - q) - y * std.f64.ln(q)
+            }
+        }
+    }
+    let mean = total / labels.len().to_f64()
+    match o {
+        .SquaredError => ("rmse", mean.sqrt())
+        .Logistic => ("logloss", mean)
+    }
+}
+
+priv fn need(ok: bool, name: str, why: str) fails { Error } {
+    if !ok { fail .BadParam { name: name.clone(), why: why.clone() } }
+}
+
+/// Refuses settings that make no sense, NaN included.
+pub fn Params.check(p: Params) fails { Error } {
+    let t = p.tree
+    need(p.rounds >= 1, "rounds", "must be at least 1")?
+    need(p.max_bin >= 2 && p.max_bin <= 65_535, "max-bin", "must be from 2 to 65535")?
+    need(t.max_depth >= 1 && t.max_depth <= 64, "max-depth", "must be from 1 to 64")?
+    need(t.learning_rate > 0.0 && t.learning_rate.is_finite(), "learning-rate", "must be above 0")?
+    need(t.reg_lambda >= 0.0 && t.reg_lambda.is_finite(), "lambda", "must be 0 or more")?
+    need(t.gamma >= 0.0 && t.gamma.is_finite(), "gamma", "must be 0 or more")?
+    need(t.min_child_weight >= 0.0 && t.min_child_weight.is_finite(), "min-child-weight", "must be 0 or more")?
+    if p.base_score is .Some(b) {
+        need(b.is_finite(), "base-score", "must be a finite number")?
+        if p.objective is .Logistic {
+            need(b > 0.0 && b < 1.0, "base-score", "must be between 0 and 1 for the logistic objective")?
+        }
+    }
+}
+
+/// Trains a model on `x` (features only) and `labels`, one per row.
+pub fn train(x: Table, labels: [f32], p: Params) -> Model needs { std.tasks.Tasks } fails { Error } {
+    p.check()?
+    if x.cols.len() == 0 { fail .NoFeatures }
+    if x.rows == 0 { fail .NoRows }
+    if labels.len() != x.rows { fail .BadLabel { row: labels.len(), why: "the labels and rows differ in number" } }
+    if x.rows > std.u32.MAX.to_u64() { fail .BadParam { name: "rows", why: "must fit in 32 bits" } }
+    let total: f64 = 0.0
+    for i in 0..labels.len() {
+        let y = labels[i]
+        if y.is_nan() { fail .BadLabel { row: i + 1, why: "the label is missing" } }
+        if p.objective is .Logistic && (y < 0.0 || y > 1.0) {
+            fail .BadLabel { row: i + 1, why: "the logistic objective needs labels from 0 to 1" }
+        }
+        total += y.to_f64()
+    }
+    let base_margin = p.objective.margin_of(p.base_score ?? total / x.rows.to_f64())
+
+    let data = Binned.build(x.cols, x.rows, p.max_bin)
+    let grower = Grower.new(data)
+    let margins: Vec<f32> = Vec.filled(x.rows, base_margin)
+    let grads: Vec<Grad> = Vec.filled(x.rows, Grad { g: 0.0, h: 0.0 })
+    let trees: Vec<Tree> = []
+    for _ in 0..p.rounds {
+        std.tasks.par_for_chunks_mut(mut grads, ROW_BLOCK) { c, chunk =>
+            let base = c * ROW_BLOCK
+            for i in 0..chunk.len() { chunk[i] = p.objective.grad(margins[base + i], labels[base + i]) }
+        }
+        trees.push(grower.grow(data, grads, p.tree, mut margins))
+    }
+    Model { format: FORMAT, version: VERSION, objective: p.objective, base_margin, features: x.names.clone(), trees }
+}
+
+/// Predictions for every row. `x` must have exactly the model's columns, in order ([[Table.select]]).
+pub fn Model.predict(m: Model, x: Table) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(x.rows, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, 1024) { c, chunk =>
+        let row: Vec<f32> = Vec.filled(x.cols.len(), 0.0)
+        for i in 0..chunk.len() {
+            for f in 0..x.cols.len() { row[f] = x.cols[f][c * 1024 + i] }
+            let margin = m.base_margin
+            for t in m.trees { margin += t.predict(row) }
+            chunk[i] = m.objective.transform(margin)
+        }
+    }
+    out
+}
+
+pub fn Model.to_json(m: Model) -> str { std.json.encode(m) }
+
+/// Reads a model and checks that every tree can be walked safely.
+pub fn Model.from_json(text: str) -> Model fails { Error } {
+    let m: Model = std.json.decode(text) catch {
+        e => fail .BadModel("$e")
+    }
+    if m.format != FORMAT { fail .BadModel("not a bloodboost model") }
+    if m.version != VERSION { fail .BadModel("unsupported version ${m.version}") }
+    if !m.base_margin.is_finite() { fail .BadModel("the base margin is not finite") }
+    for t in m.trees {
+        let n = t.nodes.len()
+        if n == 0 { fail .BadModel("a tree has no nodes") }
+        for i in 0..n {
+            let d = t.nodes[i]
+            if !d.value.is_finite() || !d.threshold.is_finite() { fail .BadModel("a node value is not finite") }
+            if d.left != 0 {
+                // Children after their parent means every walk ends.
+                if d.left.to_u64() <= i || d.right.to_u64() <= i || d.left.to_u64() >= n || d.right.to_u64() >= n {
+                    fail .BadModel("a tree has a bad child link")
+                }
+                if d.feature.to_u64() >= m.features.len() { fail .BadModel("a tree uses an unknown feature") }
+            }
+        }
+    }
+    m
+}

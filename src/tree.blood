@@ -1,0 +1,701 @@
+namespace bloodboost
+
+/// The first and second derivative of the loss for one row.
+@derive(Copy)
+pub struct Grad {
+    pub g: f32
+    pub h: f32
+}
+
+/// A sum of gradients: one histogram bin, or a whole node.
+@derive(Copy)
+pub struct Stat {
+    pub g: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+/// A split (`left != 0`) or a leaf. Children always come after their parent in the tree.
+@derive(Copy, Eq, std.Json)
+pub struct Node {
+    pub feature: u32
+    pub threshold: f32
+    pub default_left: bool
+    pub left: u32
+    pub right: u32
+    pub value: f32
+}
+
+@derive(Eq, std.Json)
+pub struct Tree {
+    pub nodes: Vec<Node>
+}
+
+/// The settings that shape one tree.
+@derive(Copy)
+pub struct TreeParams {
+    pub max_depth: u64 = 6
+    pub learning_rate: f64 = 0.3
+    pub reg_lambda: f64 = 1.0
+    pub gamma: f64 = 0.0
+    pub min_child_weight: f64 = 1.0
+}
+
+/// A split has to gain more than this, as in XGBoost.
+const MIN_GAIN: f32 = 0.000001
+
+/// Rows whose neighbours are this far apart on average count as scattered.
+const SPARSE_GAP: u64 = 8
+/// Scattered rows fetched into cache before counting them.
+const TOUCH_ROWS: u64 = 64
+/// Rows handled as one unit of work.
+const ROW_BLOCK: u64 = 8192
+/// A node with more rows than this is counted in pieces, at most [[MAX_PIECES]] of them.
+const PIECE_ROWS: u64 = 16_384
+const MAX_PIECES: u64 = 32
+/// Nodes split together, so that small nodes share the cost of waking the threads: at least this
+/// many, and more if they have few feature blocks.
+const MIN_BATCH: u64 = 32
+const BATCH_TILES: u64 = 1024
+/// Bin updates worth handing to another thread (about 10 microseconds).
+const MIN_WORK: u64 = 20_000
+
+@derive(Copy)
+priv struct Split {
+    gain: f32 = 0.0
+    feature: u64 = 0
+    bin: u64 = 0
+    default_left: bool = false
+    left: Stat = Stat {}
+    right: Stat = Stat {}
+}
+
+priv fn Split.is_worth(s: Split, p: TreeParams) -> bool {
+    s.gain > MIN_GAIN && s.gain.to_f64() >= p.gamma
+}
+
+/// A node's rows, as a range of [[Grower]]'s row list.
+@derive(Copy)
+priv struct Span {
+    begin: u64
+    end: u64
+}
+
+/// A node waiting to be split, with its histogram: one part per feature block.
+priv struct Open {
+    id: u64
+    depth: u64
+    split: Split
+    hist: Vec<Vec<Stat>>
+}
+
+/// Two new children: one is counted from its rows, the other is the parent minus that one.
+/// The root is counted and has no sibling.
+priv struct Pair {
+    counted: u64
+    other: u64
+    depth: u64
+    rows: Span
+    counted_sum: Stat
+    other_sum: Stat
+}
+
+/// One feature block's histogram over some of a large [[Pair]]'s rows.
+priv struct Count {
+    block: u64
+    rows: Span
+    hist: Vec<Stat>
+}
+
+/// One feature block of one [[Pair]]: a unit of work that owns everything it writes.
+priv struct Tile {
+    pair: u64
+    block: u64
+    counted: Vec<Stat>
+    /// The histograms that `counted` is the sum of, if the rows were counted in pieces.
+    pieces: Vec<Vec<Stat>>
+    /// The parent's histogram going in, the other child's coming out. Empty for the root.
+    other: Vec<Stat>
+    best_counted: Split = Split {}
+    best_other: Split = Split {}
+}
+
+/// Some of a node's rows, and room to sort them by the side they go to.
+priv struct Part {
+    job: u64 = 0
+    rows: Span = Span { begin: 0, end: 0 }
+    left: Vec<u32>
+    right: Vec<u32>
+    nl: u64 = 0
+    nr: u64 = 0
+}
+
+/// Rows to write back at `at`: `parts[part]`'s left or right side.
+@derive(Copy)
+priv struct Piece {
+    at: u64
+    len: u64
+    part: u64
+    right: bool
+}
+
+priv fn node_gain(s: Stat, lambda: f64) -> f64 {
+    if s.h <= 0.0 { 0.0 } else { s.g * s.g / (s.h + lambda) }
+}
+
+priv fn leaf_value(s: Stat, p: TreeParams) -> f32 {
+    if s.h <= 0.0 || s.h < p.min_child_weight { return 0.0 }
+    (- s.g / (s.h + p.reg_lambda) * p.learning_rate).to_f32()
+}
+
+priv fn leaf(value: f32) -> Node {
+    Node { feature: 0, threshold: 0.0, default_left: false, left: 0, right: 0, value }
+}
+
+/// Whether a node with this sum could have two children of at least the smallest weight. Only
+/// clear cases are refused, to leave room for rounding.
+priv fn can_split(s: Stat, p: TreeParams) -> bool { s.h >= p.min_child_weight * 1.99 }
+
+/// How many of `items` equal pieces of `work` to hand out at once.
+priv fn grain(items: u64, work: u64) -> u64 {
+    std.num.max(1, items * MIN_WORK / std.num.max(work, 1))
+}
+
+/// Adds rows to a block's histogram. `ordered[i]` belongs to `rows[i]`, and the block's feature
+/// `j` starts at `starts[j]` in `hist`.
+priv fn accumulate<T: BinCode + std.Copy>(block: [T], rows: [u32], ordered: [Grad], starts: [u64], even: bool, mut hist: [Stat]) {
+    let n = rows.len()
+    if n == 0 { return }
+    // `rows` is ascending, so this is how thinly it's spread over the block.
+    let sparse = (rows[n - 1] - rows[0]).to_u64() > n * SPARSE_GAP
+    let at: u64 = 0
+    while at < n {
+        let end = if sparse { std.num.min(at + TOUCH_ROWS, n) } else { n }
+        if sparse { touch(block, rows[at..end], starts.len()) }
+        if even {
+            count_even(block, rows[at..end], ordered[at..end], starts.len(), mut hist)
+        } else {
+            count(block, rows[at..end], ordered[at..end], starts, mut hist)
+        }
+        at = end
+    }
+}
+
+/// [[accumulate]] for whichever width the block has.
+priv fn Bins.accumulate(block: Bins, rows: [u32], ordered: [Grad], starts: [u64], even: bool, mut hist: [Stat]) {
+    match block {
+        .Narrow(v) => accumulate<u8>(v, rows, ordered, starts, even, mut hist)
+        .Wide(v) => accumulate<u16>(v, rows, ordered, starts, false, mut hist)
+    }
+}
+
+/// Reads each row's bins once, to bring them into cache. Counting does so much per row that the
+/// processor would wait for one row at a time; in this short loop it fetches many at once.
+priv fn touch<T: BinCode + std.Copy>(block: [T], rows: [u32], width: u64) {
+    let seen: u64 = 0
+    for i in 0..rows.len() {
+        let first = rows[i].to_u64() * width
+        seen |= block[first].bin() | block[first + width - 1].bin()
+    }
+    let _ = seen.black_box()
+}
+
+priv fn count<T: BinCode + std.Copy>(block: [T], rows: [u32], ordered: [Grad], starts: [u64], mut hist: [Stat]) {
+    let width = starts.len()
+    for i in 0..rows.len() {
+        let g = ordered[i].g.to_f64()
+        let h = ordered[i].h.to_f64()
+        let at = rows[i].to_u64() * width
+        let row = block[at..at + width]
+        for j in 0..width {
+            let k = starts[j] + row[j].bin()
+            let s = hist[k]
+            hist[k] = Stat { g: s.g + g, h: s.h + h }
+        }
+    }
+}
+
+/// [[count]] for an even block of one-byte bins, where feature `j` starts at `j * 256`. No bin can
+/// leave its feature's slots, so the compiler drops nearly every check.
+@overflow(wrap)
+priv fn count_even<T: BinCode + std.Copy>(block: [T], rows: [u32], ordered: [Grad], width: u64, mut hist: [Stat]) {
+    let fours = width / 4
+    for i in 0..rows.len() {
+        let g = ordered[i].g.to_f64()
+        let h = ordered[i].h.to_f64()
+        let at = rows[i].to_u64() * width
+        let row = block[at..at + width]
+        for q in 0..fours {
+            add_four(row[q * 4..q * 4 + 4], g, h, mut hist[q * 1024..q * 1024 + 1024])
+        }
+        for j in fours * 4..width {
+            let k = j * 256 + (row[j].bin() & 255)
+            let s = hist[k]
+            hist[k] = Stat { g: s.g + g, h: s.h + h }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_four<T: BinCode + std.Copy>(row: [T], g: f64, h: f64, mut hist: [Stat]) {
+    let a = row[0].bin() & 255
+    let s = hist[a]
+    hist[a] = Stat { g: s.g + g, h: s.h + h }
+    let b = 256 + (row[1].bin() & 255)
+    let t = hist[b]
+    hist[b] = Stat { g: t.g + g, h: t.h + h }
+    let c = 512 + (row[2].bin() & 255)
+    let u = hist[c]
+    hist[c] = Stat { g: u.g + g, h: u.h + h }
+    let d = 768 + (row[3].bin() & 255)
+    let v = hist[d]
+    hist[d] = Stat { g: v.g + g, h: v.h + h }
+}
+
+/// Improves `best` with feature `f`'s splits. `hist` has the feature's `n` bins, then its
+/// missing slot if it has one. Ties keep the earlier split: the lowest feature, the lowest cut,
+/// then missing going right, which is XGBoost's order.
+@overflow(wrap)
+priv fn scan_feature(mut best: Split, f: u64, n: u64, hist: [Stat], has_missing: bool, sum: Stat, p: TreeParams) {
+    let parent = node_gain(sum, p.reg_lambda)
+    let all = pair_of(sum.g, sum.h)
+    let lambda = std.simd.f64x2.splat(p.reg_lambda)
+    // A child without weight gains nothing, so it's never worth a look.
+    let least = std.f64.max(p.min_child_weight, std.f64.MIN_POSITIVE)
+    let bins = hist[0..n]
+    let acc = std.simd.f64x2.splat(0.0)
+    for b in 0..bins.len() {
+        acc = acc + pair_of(bins[b].g, bins[b].h)
+        let rest = all - acc
+        let gain = split_gain(acc, rest, lambda, least, parent)
+        if gain > best.gain {
+            best = Split { gain, feature: f, bin: b, default_left: false, left: stat_of(acc), right: stat_of(rest) }
+        }
+    }
+    if !has_missing { return }
+    acc = std.simd.f64x2.splat(0.0)
+    let b = n
+    while b > 1 {
+        b -= 1
+        acc = acc + pair_of(bins[b].g, bins[b].h)
+        let rest = all - acc
+        let gain = split_gain(acc, rest, lambda, least, parent)
+        if gain > best.gain {
+            best = Split { gain, feature: f, bin: b - 1, default_left: true, left: stat_of(rest), right: stat_of(acc) }
+        }
+    }
+}
+
+@inline(always)
+priv fn pair_of(a: f64, b: f64) -> simd<f64, 2> { std.simd.f64x2.from_array([a, b]) }
+
+@inline(always)
+priv fn stat_of(v: simd<f64, 2>) -> Stat { Stat { g: std.simd.f64x2.lane(v, 0), h: std.simd.f64x2.lane(v, 1) } }
+
+/// What splitting a node into `a` and `b` gains, each a gradient and hessian sum. Zero if either
+/// has less than `least` hessian. Both sides are worked out at once.
+@inline(always)
+priv fn split_gain(a: simd<f64, 2>, b: simd<f64, 2>, lambda: simd<f64, 2>, least: f64, parent: f64) -> f32 {
+    let g = pair_of(std.simd.f64x2.lane(a, 0), std.simd.f64x2.lane(b, 0))
+    let h = pair_of(std.simd.f64x2.lane(a, 1), std.simd.f64x2.lane(b, 1))
+    if std.simd.f64x2.lane(h, 0) < least || std.simd.f64x2.lane(h, 1) < least { return 0.0 }
+    (std.simd.f64x2.reduce_add(g * g / (h + lambda)) - parent).to_f32()
+}
+
+/// Fills the tile's histograms and finds each child's best split among its features.
+priv fn Tile.run(mut t: Tile, data: Binned, layout: Layout, pair: Pair, rows: [u32], ordered: [Grad], p: TreeParams) {
+    let first = t.block * data.width
+    let end = std.num.min(first + data.width, data.cuts.len())
+    for s in mut t.counted { s = Stat {} }
+    if t.pieces.len() == 0 {
+        data.blocks[t.block].accumulate(rows, ordered, layout.offsets[first..end], layout.even[t.block], mut t.counted)
+    } else {
+        for piece in t.pieces {
+            for i in 0..piece.len() {
+                let a = t.counted[i]
+                let b = piece[i]
+                t.counted[i] = Stat { g: a.g + b.g, h: a.h + b.h }
+            }
+        }
+    }
+    for i in 0..t.other.len() {
+        let a = t.other[i]
+        let b = t.counted[i]
+        t.other[i] = Stat { g: a.g - b.g, h: a.h - b.h }
+    }
+    for f in first..end {
+        let lo = layout.offsets[f]
+        let hi = lo + data.slots(f)
+        let n = data.cuts[f].len()
+        if can_split(pair.counted_sum, p) {
+            scan_feature(mut t.best_counted, f, n, t.counted[lo..hi], data.has_missing[f], pair.counted_sum, p)
+        }
+        if t.other.len() != 0 && can_split(pair.other_sum, p) {
+            scan_feature(mut t.best_other, f, n, t.other[lo..hi], data.has_missing[f], pair.other_sum, p)
+        }
+    }
+}
+
+/// Sorts `rows` by side into the part's own buffers, keeping their order on each.
+priv fn Part.sort<T: BinCode + std.Copy>(mut t: Part, rows: [u32], bins: [T], split: Split, missing_bin: u64) {
+    let nl: u64 = 0
+    let nr: u64 = 0
+    // The missing bin is above every split bin, so it goes right unless told otherwise.
+    let also_left = if split.default_left { missing_bin } else { split.bin }
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let b = bins[r.to_u64()].bin()
+        // Both sides are written and one is kept: a branch here would be a coin flip.
+        let goes_left: u64 = if b <= split.bin || b == also_left { 1 } else { 0 }
+        t.left[nl] = r
+        t.right[nr] = r
+        nl += goes_left
+        nr += 1 - goes_left
+    }
+    t.nl = nl
+    t.nr = nr
+}
+
+/// Where each feature's slots are in its block's histogram.
+priv struct Layout {
+    offsets: Vec<u64>
+    /// Slots per block.
+    slots: Vec<u64>
+    /// Whether each feature of a block has exactly 256 slots, for [[count_even]].
+    even: Vec<bool>
+}
+
+priv fn Layout.new(data: Binned) -> Layout {
+    let out = Layout { offsets: [], slots: [], even: [] }
+    for b in 0..data.blocks.len() {
+        let first = b * data.width
+        let end = std.num.min(first + data.width, data.cuts.len())
+        let used: u64 = 0
+        for f in first..end { used += data.slots(f) }
+        // Slots cost time to clear and add up, so features with few bins stay packed.
+        let even = data.blocks[b] is .Narrow(_) && used * 2 >= (end - first) * 256
+        let at: u64 = 0
+        for f in first..end {
+            out.offsets.push(at)
+            at += if even { 256 } else { data.slots(f) }
+        }
+        out.slots.push(at)
+        out.even.push(even)
+    }
+    out
+}
+
+/// Grows trees over one binned table, reusing its buffers from tree to tree.
+pub struct Grower {
+    priv layout: Layout
+    priv rows: Vec<u32>
+    priv ordered: Vec<Grad>
+    priv parts: Vec<Part>
+    /// Unused histograms: whole ones, and single blocks by block number.
+    priv spare: Vec<Vec<Vec<Stat>>>
+    priv spare_blocks: Vec<Vec<Vec<Stat>>>
+}
+
+pub fn Grower.new(data: Binned) -> Grower {
+    Grower {
+        layout: Layout.new(data)
+        rows: Vec.filled(data.rows, 0)
+        ordered: Vec.filled(data.rows, Grad { g: 0.0, h: 0.0 })
+        parts: []
+        spare: []
+        spare_blocks: [[] for _ in 0..data.blocks.len()]
+    }
+}
+
+priv fn Grower.blank(mut w: Grower) -> Vec<Vec<Stat>> {
+    (try w.spare.pop()).ok() ?? [Vec.filled(n, Stat {}) for n in w.layout.slots]
+}
+
+/// Sorts the rows of every job's node by side, in place. Returns how many go left in each.
+priv fn Grower.partition(mut w: Grower, data: Binned, jobs: [Open], spans: [Span]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let used: u64 = 0
+    let total: u64 = 0
+    for j in 0..jobs.len() {
+        let s = spans[jobs[j].id]
+        total += s.end - s.begin
+        let at = s.begin
+        while at < s.end {
+            let end = std.num.min(at + ROW_BLOCK, s.end)
+            if used == w.parts.len() {
+                w.parts.push(Part { left: Vec.filled(ROW_BLOCK, 0), right: Vec.filled(ROW_BLOCK, 0) })
+            }
+            w.parts[used].job = j
+            w.parts[used].rows = Span { begin: at, end }
+            used += 1
+            at = end
+        }
+    }
+    let rows: [u32] = w.rows
+    std.tasks.par_for_chunks_mut(mut w.parts.items.slice_mut(0, used), grain(used, total * 2)) { _, chunk =>
+        for t in mut chunk {
+            let split = jobs[t.job].split
+            let mine = rows[t.rows.begin..t.rows.end]
+            let missing_bin = data.cuts[split.feature].len()
+            match data.columns[split.feature] {
+                .Narrow(v) => t.sort<u8>(mine, v, split, missing_bin)
+                .Wide(v) => t.sort<u16>(mine, v, split, missing_bin)
+            }
+        }
+    }
+
+    let parts: [Part] = w.parts
+    let lefts: Vec<u64> = Vec.filled(jobs.len(), 0)
+    for i in 0..used { lefts[parts[i].job] = lefts[parts[i].job] + parts[i].nl }
+    let pieces: Vec<Piece> = []
+    let job: u64 = std.u64.MAX
+    let left_at: u64 = 0
+    let right_at: u64 = 0
+    for i in 0..used {
+        if parts[i].job != job {
+            job = parts[i].job
+            left_at = parts[i].rows.begin
+            right_at = left_at + lefts[job]
+        }
+        pieces.push(Piece { at: left_at, len: parts[i].nl, part: i, right: false })
+        pieces.push(Piece { at: right_at, len: parts[i].nr, part: i, right: true })
+        left_at += parts[i].nl
+        right_at += parts[i].nr
+    }
+    std.tasks.par_for_chunks_mut(mut w.rows, ROW_BLOCK) { k, chunk =>
+        let base = k * ROW_BLOCK
+        for c in pieces {
+            let lo = std.num.max(c.at, base)
+            let hi = std.num.min(c.at + c.len, base + chunk.len())
+            if lo < hi {
+                let from: [u32] = if c.right { parts[c.part].right } else { parts[c.part].left }
+                std.slice.copy_from(mut chunk[lo - base..hi - base], from[lo - c.at..hi - c.at])
+            }
+        }
+    }
+    lefts
+}
+
+/// Builds the pairs' histograms and queues every child that has a split worth making.
+/// `parents[i]` is the histogram of the node `pairs[i]` came from.
+priv fn Grower.expand(mut w: Grower, data: Binned, grads: [Grad], pairs: [Pair], move parents: Vec<Vec<Vec<Stat>>>, p: TreeParams, mut open: Vec<Open>) needs { std.tasks.Tasks } {
+    if pairs.len() == 0 { return }
+    let nblocks = w.layout.slots.len()
+    let nrows: u64 = 0
+    for pair in pairs { nrows += pair.rows.end - pair.rows.begin }
+
+    let rows: [u32] = w.rows
+    // The root's rows are all rows in order, so its gradients already are too.
+    let is_root = parents[0].len() == 0
+    if !is_root {
+        std.tasks.par_for_chunks_mut(mut w.ordered, ROW_BLOCK) { c, chunk =>
+            let base = c * ROW_BLOCK
+            for pair in pairs {
+                let lo = std.num.max(pair.rows.begin, base)
+                let hi = std.num.min(pair.rows.end, base + chunk.len())
+                for i in lo..hi { chunk[i - base] = grads[rows[i].to_u64()] }
+            }
+        }
+    }
+
+    let ordered: [Grad] = if is_root { grads } else { w.ordered }
+    let layout = w.layout.clone()
+    let counts: Vec<Count> = []
+    for pair in pairs {
+        let n = pair.rows.end - pair.rows.begin
+        if n > PIECE_ROWS {
+            let len = std.num.max(PIECE_ROWS, div_up(n, MAX_PIECES))
+            for at in 0..div_up(n, len) {
+                let begin = pair.rows.begin + at * len
+                let span = Span { begin, end: std.num.min(begin + len, pair.rows.end) }
+                for b in 0..nblocks {
+                    let hist = (try w.spare_blocks[b].pop()).ok() ?? Vec.filled(w.layout.slots[b], Stat {})
+                    counts.push(Count { block: b, rows: span, hist })
+                }
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut counts, 1) { _, chunk =>
+        for c in mut chunk {
+            let first = c.block * data.width
+            let end = std.num.min(first + data.width, data.cuts.len())
+            let s = c.rows
+            for slot in mut c.hist { slot = Stat {} }
+            data.blocks[c.block].accumulate(rows[s.begin..s.end], ordered[s.begin..s.end], layout.offsets[first..end], layout.even[c.block], mut c.hist)
+        }
+    }
+
+    let tiles: Vec<Tile> = Vec.with_capacity(pairs.len() * nblocks)
+    let i: u64 = 0
+    let next: u64 = 0
+    for parent in move parents {
+        let counted = w.blank()
+        for b in 0..nblocks {
+            let other: Vec<Stat> = if parent.len() == 0 { [] } else { std.mem.take(mut parent[b]) }
+            tiles.push(Tile { pair: i, block: b, counted: std.mem.take(mut counted[b]), pieces: [], other })
+        }
+        let end = pairs[i].rows.end
+        if pairs[i].rows.end - pairs[i].rows.begin > PIECE_ROWS {
+            while next < counts.len() && counts[next].rows.end <= end && counts[next].rows.begin >= pairs[i].rows.begin {
+                tiles[i * nblocks + counts[next].block].pieces.push(std.mem.take(mut counts[next].hist))
+                next += 1
+            }
+        }
+        i += 1
+    }
+
+    let work = nrows * data.cuts.len() + tiles.len() * data.width * 512
+    let at_once = grain(tiles.len(), work)
+    std.tasks.par_for_chunks_mut(mut tiles, at_once) { _, chunk =>
+        for t in mut chunk {
+            let pair = pairs[t.pair]
+            let s = pair.rows
+            t.run(data, layout, pair, rows[s.begin..s.end], ordered[s.begin..s.end], p)
+        }
+    }
+
+    for k in 0..pairs.len() {
+        let pair = pairs[k]
+        let counted: Vec<Vec<Stat>> = Vec.with_capacity(nblocks)
+        let other: Vec<Vec<Stat>> = Vec.with_capacity(nblocks)
+        let best_counted = Split {}
+        let best_other = Split {}
+        for b in 0..nblocks {
+            let at = k * nblocks + b
+            if tiles[at].best_counted.gain > best_counted.gain { best_counted = tiles[at].best_counted }
+            if tiles[at].best_other.gain > best_other.gain { best_other = tiles[at].best_other }
+            counted.push(std.mem.take(mut tiles[at].counted))
+            other.push(std.mem.take(mut tiles[at].other))
+            for piece in move std.mem.take(mut tiles[at].pieces) { w.spare_blocks[b].push(move piece) }
+        }
+        if best_counted.is_worth(p) {
+            open.push(Open { id: pair.counted, depth: pair.depth, split: best_counted, hist: move counted })
+        } else {
+            w.spare.push(move counted)
+        }
+        if best_other.is_worth(p) {
+            open.push(Open { id: pair.other, depth: pair.depth, split: best_other, hist: move other })
+        } else if pair.other != 0 {
+            w.spare.push(move other)
+        }
+    }
+}
+
+/// The sum of all gradients, added up block by block so that it doesn't depend on the threads.
+priv fn total(grads: [Grad]) -> Stat needs { std.tasks.Tasks } {
+    let blocks = [i for i in 0..(grads.len() + ROW_BLOCK - 1) / ROW_BLOCK]
+    let sums = std.tasks.par_map_dynamic(blocks, 1) { b =>
+        let s = Stat {}
+        for i in b * ROW_BLOCK..std.num.min((b + 1) * ROW_BLOCK, grads.len()) {
+            s = Stat { g: s.g + grads[i].g.to_f64(), h: s.h + grads[i].h.to_f64() }
+        }
+        s
+    }
+    let all = Stat {}
+    for s in sums { all = Stat { g: all.g + s.g, h: all.h + s.h } }
+    all
+}
+
+/// The first index in the ascending `rows` that holds `row` or more.
+priv fn first_at_least(rows: [u32], row: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid].to_u64() < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Adds each leaf's value to its rows. A node's rows are always ascending, so every block of
+/// `margins` can look up its share of each leaf.
+priv fn add_leaves(nodes: [Node], spans: [Span], rows: [u32], mut margins: [f32]) needs { std.tasks.Tasks } {
+    // Trees with many leaves get longer blocks, to keep the lookups cheap next to the additions.
+    let block = std.num.max(ROW_BLOCK, nodes.len() * 64)
+    std.tasks.par_for_chunks_mut(mut margins, block) { c, chunk =>
+        let base = c * block
+        for i in 0..nodes.len() {
+            let n = nodes[i]
+            if n.left == 0 {
+                let mine = rows[spans[i].begin..spans[i].end]
+                for k in first_at_least(mine, base)..first_at_least(mine, base + chunk.len()) {
+                    let at = mine[k].to_u64() - base
+                    chunk[at] = chunk[at] + n.value
+                }
+            }
+        }
+    }
+}
+
+/// Fits one tree to `grads` and adds its output to `margins`. Work is divided the same way
+/// whatever the number of threads, so the tree is too.
+pub fn Grower.grow(mut w: Grower, data: Binned, grads: [Grad], p: TreeParams, mut margins: [f32]) -> Tree needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut w.rows, ROW_BLOCK) { c, chunk =>
+        for i in 0..chunk.len() { chunk[i] = (c * ROW_BLOCK + i).to_u32() }
+    }
+    let root = total(grads)
+    let nodes: Vec<Node> = [leaf(leaf_value(root, p))]
+    let spans: Vec<Span> = [Span { begin: 0, end: data.rows }]
+    let open: Vec<Open> = []
+    if p.max_depth > 0 {
+        let all = Pair { counted: 0, other: 0, depth: 0, rows: spans[0], counted_sum: root, other_sum: Stat {} }
+        w.expand(data, grads, [all], [[]], p, mut open)
+    }
+
+    let batch = std.num.max(MIN_BATCH, BATCH_TILES / std.num.max(1, w.layout.slots.len()))
+    while open.len() != 0 {
+        let jobs: Vec<Open> = []
+        while jobs.len() < batch && (try open.pop()).ok() is .Some(job) { jobs.push(move job) }
+        let lefts = w.partition(data, jobs, spans)
+        let pairs: Vec<Pair> = []
+        let parents: Vec<Vec<Vec<Stat>>> = []
+        let j: u64 = 0
+        for job in move jobs {
+            let Open { id, depth, split, hist } = move job
+            let span = spans[id]
+            let mid = span.begin + lefts[j]
+            j += 1
+            let left = nodes.len()
+            let right = left + 1
+            nodes[id] = Node {
+                feature: split.feature.to_u32()
+                threshold: data.cuts[split.feature][split.bin]
+                default_left: split.default_left
+                left: left.to_u32()
+                right: right.to_u32()
+                value: 0.0
+            }
+            nodes.push(leaf(leaf_value(split.left, p)))
+            nodes.push(leaf(leaf_value(split.right, p)))
+            let ls = Span { begin: span.begin, end: mid }
+            let rs = Span { begin: mid, end: span.end }
+            spans.push(ls)
+            spans.push(rs)
+            if depth + 1 < p.max_depth && (can_split(split.left, p) || can_split(split.right, p)) {
+                // Count the smaller child; subtraction gives the larger one.
+                pairs.push(if ls.end - ls.begin <= rs.end - rs.begin {
+                    Pair { counted: left, other: right, depth: depth + 1, rows: ls, counted_sum: split.left, other_sum: split.right }
+                } else {
+                    Pair { counted: right, other: left, depth: depth + 1, rows: rs, counted_sum: split.right, other_sum: split.left }
+                })
+                parents.push(move hist)
+            } else {
+                w.spare.push(move hist)
+            }
+        }
+        w.expand(data, grads, pairs, move parents, p, mut open)
+    }
+
+    add_leaves(nodes, spans, w.rows, mut margins)
+    Tree { nodes }
+}
+
+/// This tree's output for one row of features.
+pub fn Tree.predict(t: Tree, row: [f32]) -> f32 {
+    let i: u64 = 0
+    loop {
+        let n = t.nodes[i]
+        if n.left == 0 { return n.value }
+        let x = row[n.feature.to_u64()]
+        let goes_left = if x.is_nan() { n.default_left } else { x < n.threshold }
+        i = if goes_left { n.left.to_u64() } else { n.right.to_u64() }
+    }
+}

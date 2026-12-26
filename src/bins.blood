@@ -1,0 +1,191 @@
+namespace bloodboost
+
+/// Most features whose bins are stored together and whose histograms are built together.
+const MAX_BLOCK: u64 = 16
+/// Rows binned as one unit of work.
+const BIN_ROWS: u64 = 32_768
+
+/// An integer type that bins are stored in.
+trait BinCode {
+    fn encode(bin: u64) -> Self;
+    fn bin(x: Self) -> u64;
+}
+
+impl BinCode for u8 {
+    fn encode(bin: u64) -> u8 { bin.to_u8() }
+    fn bin(x: u8) -> u64 { x.to_u64() }
+}
+
+impl BinCode for u16 {
+    fn encode(bin: u64) -> u16 { bin.to_u16() }
+    fn bin(x: u16) -> u64 { x.to_u64() }
+}
+
+/// Bin numbers in one byte each if they all fit, otherwise in two.
+pub enum Bins {
+    Narrow(Vec<u8>)
+    Wide(Vec<u16>)
+}
+
+/// A table with every value replaced by a small bin number.
+///
+/// Feature `f` has `cuts[f].len()` bins, and `x` is in the first bin `b` with `x < cuts[f][b]`.
+/// Bin `cuts[f].len()` is one extra slot that holds the missing values, if it has any.
+///
+/// The bins are stored twice. `columns[f]` has one feature's, for splitting rows by a feature.
+/// `blocks[f / width]` has those of `width` neighbouring features for row 0, then for row 1, and so
+/// on, for counting. The rows of a deep node are far apart in memory, and this way one cache miss
+/// serves a whole block.
+pub struct Binned {
+    pub rows: u64
+    pub cuts: Vec<Vec<f32>>
+    pub columns: Vec<Bins>
+    pub blocks: Vec<Bins>
+    /// Features per block; the last block may have fewer.
+    pub width: u64
+    pub has_missing: Vec<bool>
+}
+
+/// How many slots feature `f` needs in a histogram.
+pub fn Binned.slots(b: Binned, f: u64) -> u64 { b.cuts[f].len() + (if b.has_missing[f] { 1 } else { 0 }) }
+
+/// Cut points for one feature, chosen the way XGBoost's `hist` method does: every distinct value
+/// when there are at most `max_bin`, evenly spaced ranks otherwise. The last cut is past the
+/// maximum, so every value has a bin. `sorted` is ascending and free of NaN.
+pub fn cut_points(sorted: [f32], max_bin: u64) -> Vec<f32> {
+    let n = sorted.len()
+    if n == 0 { return [] }
+    let distinct: Vec<f32> = [sorted[0]]
+    for i in 1..n {
+        if sorted[i] > sorted[i - 1] {
+            distinct.push(sorted[i])
+            if distinct.len() > max_bin { break }
+        }
+    }
+    let cuts: Vec<f32> = []
+    if distinct.len() <= max_bin {
+        for i in 1..distinct.len() { cuts.push(distinct[i]) }
+    } else {
+        let last = sorted[0]
+        for i in 1..max_bin {
+            let v = sorted[i * n / max_bin]
+            if v > last {
+                cuts.push(v)
+                last = v
+            }
+        }
+    }
+    let top = sorted[n - 1]
+    cuts.push(std.f32.min(top + (top.abs() + 0.00001), std.f32.MAX))
+    cuts
+}
+
+/// The cuts with infinities added up to a power of two, for [[find_bin]]. The last cut becomes one
+/// too, so that no finite value can pass it, not even one equal to it.
+pub fn pad_cuts(cuts: [f32]) -> Vec<f32> {
+    let len: u64 = 1
+    while len < cuts.len() { len *= 2 }
+    let out: Vec<f32> = Vec.filled(len, std.f32.INFINITY)
+    for i in 1..cuts.len() { out[i - 1] = cuts[i - 1] }
+    out
+}
+
+/// The first bin whose cut is above `x`, or the last bin. `padded` is from [[pad_cuts]]. A binary
+/// search that always takes the same steps: which half holds `x` is too random for a branch.
+@overflow(wrap)
+pub fn find_bin(padded: [f32], x: f32) -> u64 {
+    let at: u64 = 0
+    let half = padded.len() / 2
+    while half > 0 {
+        at += if padded[at + half - 1] <= x { half } else { 0 }
+        half /= 2
+    }
+    at
+}
+
+/// `a / b`, rounded up. Zero when both are.
+priv fn div_up(a: u64, b: u64) -> u64 {
+    if a == 0 { 0 } else { (a - 1) / b + 1 }
+}
+
+priv struct Column {
+    cuts: Vec<f32>
+    has_missing: bool
+    narrow: bool
+}
+
+priv fn cut_column(col: Vec<f32>, max_bin: u64, narrow: bool) -> Column {
+    let sorted: Vec<f32> = Vec.with_capacity(col.len())
+    for x in col {
+        if !x.is_nan() { sorted.push(x) }
+    }
+    std.slice.sort_f32(mut sorted)
+    let cuts = cut_points(sorted, max_bin)
+    let has_missing = sorted.len() < col.len()
+    // The missing slot only needs a number if something is missing.
+    let slots = cuts.len() + (if has_missing { 1 } else { 0 })
+    Column { cuts, has_missing, narrow: narrow && slots <= 256 }
+}
+
+priv fn encode_column<T: BinCode + std.Copy + std.Portable>(col: [f32], cuts: [f32]) -> Vec<T> needs { std.tasks.Tasks } {
+    let bins: Vec<T> = Vec.filled(col.len(), BinCode.encode<T>(0))
+    let padded = pad_cuts(cuts)
+    std.tasks.par_for_chunks_mut(mut bins, BIN_ROWS) { c, chunk =>
+        for i in 0..chunk.len() {
+            let x = col[c * BIN_ROWS + i]
+            chunk[i] = BinCode.encode<T>(if x.is_nan() { cuts.len() } else { find_bin(padded, x) })
+        }
+    }
+    bins
+}
+
+/// Copies one feature's bins to every `width`-th place of its block.
+priv fn weave<T: BinCode + std.Copy, U: BinCode + std.Copy>(from: [T], mut block: [U], place: u64, width: u64) {
+    for r in 0..from.len() { block[r * width + place] = BinCode.encode<U>(from[r].bin()) }
+}
+
+priv fn weave_block<U: BinCode + std.Copy + std.Portable>(columns: [Bins], rows: u64) -> Vec<U> needs { std.tasks.Tasks } {
+    let width = columns.len()
+    let block: Vec<U> = Vec.filled(rows * width, BinCode.encode<U>(0))
+    std.tasks.par_for_chunks_mut(mut block, BIN_ROWS * width) { c, chunk =>
+        let lo = c * BIN_ROWS
+        let hi = lo + chunk.len() / width
+        for f in 0..width {
+            match columns[f] {
+                .Narrow(v) => weave<u8, U>(v[lo..hi], mut chunk, f, width)
+                .Wide(v) => weave<u16, U>(v[lo..hi], mut chunk, f, width)
+            }
+        }
+    }
+    block
+}
+
+/// Bins every column of `cols`.
+pub fn Binned.build(cols: Vec<Vec<f32>>, rows: u64, max_bin: u64) -> Binned needs { std.tasks.Tasks } {
+    build_bins(cols, rows, max_bin, true)
+}
+
+/// [[Binned.build]], with one-byte bins allowed or not.
+priv fn build_bins(cols: Vec<Vec<f32>>, rows: u64, max_bin: u64, narrow: bool) -> Binned needs { std.tasks.Tasks } {
+    let cut = std.tasks.par_map_dynamic(cols, 1) { col => cut_column(col, max_bin, narrow) }
+    let ids: Vec<u64> = [f for f in 0..cols.len()]
+    let columns = std.tasks.par_map_dynamic(ids, 1) { f =>
+        if cut[f].narrow { Bins.Narrow(encode_column<u8>(cols[f], cut[f].cuts)) } else { Bins.Wide(encode_column<u16>(cols[f], cut[f].cuts)) }
+    }
+    // As few blocks as MAX_BLOCK allows, of nearly equal size, in fours for [[count_even]].
+    let width = std.num.max(1, div_up(div_up(cols.len(), div_up(cols.len(), MAX_BLOCK)), 4) * 4)
+    let blocks: Vec<Bins> = []
+    for b in 0..div_up(cols.len(), width) {
+        let first = b * width
+        let end = std.num.min(first + width, cols.len())
+        let fits = true
+        for f in first..end { fits = fits && cut[f].narrow }
+        blocks.push(if fits { Bins.Narrow(weave_block<u8>(columns[first..end], rows)) } else { Bins.Wide(weave_block<u16>(columns[first..end], rows)) })
+    }
+    let out = Binned { rows, cuts: [], columns, blocks, width, has_missing: [] }
+    for c in move cut {
+        out.has_missing.push(c.has_missing)
+        out.cuts.push(move c.cuts)
+    }
+    out
+}

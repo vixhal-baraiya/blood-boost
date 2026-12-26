@@ -1,0 +1,141 @@
+namespace bloodboost
+
+/// Everything that can go wrong with the user's data, settings or model file.
+@derive(Eq, Show)
+pub enum Error {
+    Csv { why: csv.Error }
+    NoHeader
+    NoRows
+    Ragged { line: u64, got: u64, want: u64 }
+    BadNumber { line: u64, column: str }
+    DuplicateColumn { name: str }
+    MissingColumn { name: str }
+    NoFeatures
+    BadLabel { row: u64, why: str }
+    BadParam { name: str, why: str }
+    BadModel { why: str }
+}
+
+/// One sentence for the terminal.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Csv(why) => "malformed CSV: $why"
+        .NoHeader => "the CSV is empty: expected a header row"
+        .NoRows => "the CSV has a header but no data rows"
+        .Ragged { line, got, want } => "line $line has $got fields, expected $want"
+        .BadNumber { line, column } => "line $line, column \"$column\": not a finite number"
+        .DuplicateColumn(name) => "the header names \"$name\" more than once"
+        .MissingColumn(name) => "the CSV has no column named \"$name\""
+        .NoFeatures => "the CSV has no feature columns besides the label"
+        .BadLabel { row, why } => "data row $row: $why"
+        .BadParam { name, why } => "$name $why"
+        .BadModel(why) => "invalid model file: $why"
+    }
+}
+
+/// A numeric table stored by column. A missing cell is NaN; every other cell is finite.
+pub struct Table {
+    pub names: Vec<str>
+    pub rows: u64
+    pub cols: Vec<Vec<f32>>
+}
+
+priv fn is_missing(cell: [u8]) -> bool {
+    cell.len() == 0 || cell.eq(b"NA") || cell.eq(b"NaN") || cell.eq(b"nan") || cell.eq(b"null")
+}
+
+priv fn trim_cell(cell: [u8]) -> [u8] {
+    let lo: u64 = 0
+    let hi = cell.len()
+    while lo < hi && (cell[lo] == ' ' || cell[lo] == '\t') { lo += 1 }
+    while hi > lo && (cell[hi - 1] == ' ' || cell[hi - 1] == '\t') { hi -= 1 }
+    cell[lo..hi]
+}
+
+/// Reads a CSV with a header row. Empty cells, `NA`, `NaN`, `nan` and `null` are missing.
+pub fn Table.parse(data: [u8]) -> Table fails { Error } {
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let line: u64 = 1
+
+    let head = cur.next_record(data, opts, mut rec) catch { e => fail .Csv(e) }
+    let .Some(first) = head else { fail .NoHeader }
+    line = first.line
+    let width = rec.len()
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let cols: Vec<Vec<f32>> = []
+    for i in 0..width {
+        let name = std.text.from_utf8_lossy(trim_cell(rec.field(i)))
+        if !seen.insert(name.clone()) { fail .DuplicateColumn(name) }
+        names.push(name)
+        cols.push([])
+    }
+
+    let rows: u64 = 0
+    loop {
+        let step = cur.next_record(data, opts, mut rec) catch { e => fail .Csv(e) }
+        let .Some(row) = step else { break }
+        let blank = rec.len() == 1 && rec.field(0).len() == 0
+        if !(blank && width > 1) {
+            if rec.len() != width { fail .Ragged { line, got: rec.len(), want: width } }
+            for i in 0..width {
+                let cell = trim_cell(rec.field(i))
+                let x: f32 = if is_missing(cell) {
+                    std.f32.NAN
+                } else {
+                    let v = std.num.parse_f32_bytes(cell) catch {
+                        std.Malformed { .. } => fail .BadNumber { line, column: names[i].clone() }
+                    }
+                    if !v.is_finite() { fail .BadNumber { line, column: names[i].clone() } }
+                    v
+                }
+                cols[i].push(x)
+            }
+            rows += 1
+        }
+        line = row.line
+    }
+    if rows == 0 { fail .NoRows }
+    Table { names, rows, cols }
+}
+
+/// Where the column called `name` is.
+pub fn Table.find(t: Table, name: str) -> u64 fails { Error } {
+    for i in 0..t.names.len() {
+        if t.names[i] == name { return i }
+    }
+    fail .MissingColumn(name.clone())
+}
+
+/// Takes the column `name` out of the table, leaving only the others.
+pub fn Table.take_column(mut t: Table, name: str) -> Vec<f32> fails { Error } {
+    let at = t.find(name)?
+    let names: Vec<str> = []
+    let cols: Vec<Vec<f32>> = []
+    let taken: Vec<f32> = []
+    for i in 0..t.names.len() {
+        let col = std.mem.take(mut t.cols[i])
+        if i == at {
+            taken = move col
+        } else {
+            names.push(t.names[i].clone())
+            cols.push(move col)
+        }
+    }
+    t.names = move names
+    t.cols = move cols
+    taken
+}
+
+/// Reorders the columns to `wanted` and drops the rest, so a model finds its features by name.
+pub fn Table.select(mut t: Table, wanted: Vec<str>) fails { Error } {
+    let cols: Vec<Vec<f32>> = []
+    for name in wanted {
+        let at = t.find(name)?
+        cols.push(std.mem.take(mut t.cols[at]))
+    }
+    t.cols = move cols
+    t.names = wanted.clone()
+}

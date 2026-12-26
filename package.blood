@@ -1,0 +1,6 @@
+Package {
+    name: "bloodboost"
+    version: "0.1.0"
+    entry: "bloodboost.main"
+    deps: [Dep { name: "csv", source: .Blood }]
+}

@@ -1,0 +1,11 @@
+namespace bloodboost
+
+/// Runs tasks as the surrounding layer does, but splits work for at most `limit` threads.
+/// Zero means no limit.
+pub layer std.tasks.Tasks.AtMost(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 {
+        let all = std.tasks.Tasks.width()
+        if limit == 0 { all } else { std.num.min(all, limit) }
+    }
+    ..
+}

@@ -1,0 +1,296 @@
+namespace bloodboost
+
+priv fn parse_error(text: str) -> Option<Error> {
+    (try Table.parse(text)).err()
+}
+
+priv fn small_tree(rounds: u64, tree: TreeParams) -> Params {
+    Params { rounds, base_score: .Some(0.0), tree }
+}
+
+const STEP_CSV: str = "x,y\n1,0\n2,0\n3,10\n4,10\n"
+
+test "csv: quotes, CRLF, spaces and missing cells" {
+    let t = Table.parse("\"a,b\", c \r\n1.5, -2e1 \r\n,NA\r\nNaN,0\r\n")?
+    assert t.names[0] == "a,b" && t.names[1] == "c"
+    assert t.rows == 3
+    assert t.cols[0][0] == 1.5 && t.cols[1][0] == -20.0
+    assert t.cols[0][1].is_nan() && t.cols[1][1].is_nan() && t.cols[0][2].is_nan()
+    assert t.cols[1][2] == 0.0
+}
+
+test "csv: a file without a final newline keeps its last row" {
+    assert Table.parse("a,b\n1,2\n3,4")?.rows == 2
+}
+
+test "csv: bad input is refused with its place" {
+    assert parse_error("") == .Some(.NoHeader)
+    assert parse_error("a,b\n") == .Some(.NoRows)
+    assert parse_error("a,b\n1,2\n3\n") == .Some(.Ragged { line: 3, got: 1, want: 2 })
+    assert parse_error("a,b\n1,2\n3,cat\n") == .Some(.BadNumber { line: 3, column: "b" })
+    assert parse_error("a,b\n1,inf\n") == .Some(.BadNumber { line: 2, column: "b" })
+    assert parse_error("a,a\n1,2\n") == .Some(.DuplicateColumn("a"))
+}
+
+test "columns are found by name" {
+    let t = Table.parse("a,b,c\n1,2,3\n")?
+    assert t.take_column("b")?[0] == 2.0
+    assert t.names.len() == 2
+    t.select(["c", "a"])?
+    assert t.cols[0][0] == 3.0 && t.cols[1][0] == 1.0
+    assert (try t.select(["zzz"])).err() == .Some(.MissingColumn("zzz"))
+}
+
+test "few distinct values get one bin each" {
+    let cuts = cut_points([1.0, 1.0, 2.0, 5.0], 256)
+    assert cuts.len() == 3 && cuts[0] == 2.0 && cuts[1] == 5.0 && cuts[2] > 5.0
+    let padded = pad_cuts(cuts)
+    assert padded.len() == 4
+    assert find_bin(padded, 1.0) == 0 && find_bin(padded, 1.9) == 0
+    assert find_bin(padded, 2.0) == 1 && find_bin(padded, 4.9) == 1 && find_bin(padded, 5.0) == 2
+    // The largest number is its own last cut, and still belongs to the last bin.
+    let huge = cut_points([1.0, 2.0, std.f32.MAX], 256)
+    assert huge.len() == 3 && huge[2] == std.f32.MAX
+    assert find_bin(pad_cuts(huge), std.f32.MAX) == 2
+    assert pad_cuts([]).len() == 1
+}
+
+test "many distinct values share at most max_bin even bins" {
+    let xs: Vec<f32> = []
+    for i in 0..1000u64 { xs.push(i.to_f32()) }
+    let cuts = cut_points(xs, 10)
+    assert cuts.len() == 10 && cuts[0] == 100.0 && cuts[8] == 900.0
+}
+
+test "one split gives the leaf values worked out by hand" {
+    provide { std.tasks.PoolTasks } {
+        let x = Table.parse(STEP_CSV)?
+        let y = x.take_column("y")?
+        let m = train(x, y, small_tree(1, TreeParams { max_depth: 1, learning_rate: 0.5 }))?
+        let nodes = m.trees[0].nodes.view_of()
+        assert nodes.len() == 3 && nodes[0].threshold == 3.0
+        // Left: no error. Right: G = -20, H = 2, so 20 / (2 + 1) * 0.5.
+        assert nodes[1].value == 0.0
+        assert (nodes[2].value - 3.3333333).abs() < 0.00001
+    }
+}
+
+test "gamma and min_child_weight stop splits" {
+    provide { std.tasks.PoolTasks } {
+        let x = Table.parse(STEP_CSV)?
+        let y = x.take_column("y")?
+        // The best gain is 400/3 - 400/5 = 53.33.
+        assert train(x, y, small_tree(1, TreeParams { gamma: 53.0 }))?.trees[0].nodes.len() == 3
+        assert train(x, y, small_tree(1, TreeParams { gamma: 54.0 }))?.trees[0].nodes.len() == 1
+        assert train(x, y, small_tree(1, TreeParams { min_child_weight: 3.0 }))?.trees[0].nodes.len() == 1
+    }
+}
+
+test "missing values learn the side that fits them" {
+    provide { std.tasks.PoolTasks } {
+        let low = Table.parse("x,y\n1,0\n2,0\n3,10\n4,10\n,0\n,0\n")?
+        let high = Table.parse("x,y\n1,0\n2,0\n3,10\n4,10\n,10\n,10\n")?
+        let yl = low.take_column("y")?
+        let yh = high.take_column("y")?
+        let ml = train(low, yl, small_tree(30, TreeParams {}))?
+        let mh = train(high, yh, small_tree(30, TreeParams {}))?
+        assert ml.predict(low)[4] < 0.5
+        assert mh.predict(high)[4] > 9.5
+    }
+}
+
+test "a column with no values and a constant column are ignored" {
+    provide { std.tasks.PoolTasks } {
+        let x = Table.parse("e,k,x,y\n,7,1,0\n,7,2,0\n,7,3,10\n,7,4,10\n")?
+        let y = x.take_column("y")?
+        let m = train(x, y, small_tree(30, TreeParams {}))?
+        for t in m.trees {
+            for n in t.nodes { assert n.left == 0 || n.feature == 2 }
+        }
+        assert m.predict(x)[3] > 9.5
+    }
+}
+
+test "labels and settings are checked" {
+    provide { std.tasks.PoolTasks } {
+        let x = Table.parse("x,y\n1,0\n2,3\n")?
+        let y = x.take_column("y")?
+        assert (try train(x, y, Params { objective: .Logistic })).err() is .Some(.BadLabel { row: 2, .. })
+        assert (try train(x, [0.0, std.f32.NAN], Params {})).err() is .Some(.BadLabel { row: 2, .. })
+        assert (try train(x, [0.0], Params {})).err() is .Some(.BadLabel { .. })
+        assert (try Params { rounds: 0 }.check()).err() is .Some(.BadParam { .. })
+        assert (try Params { max_bin: 1 }.check()).err() is .Some(.BadParam { .. })
+        assert (try Params { tree: TreeParams { learning_rate: std.f64.NAN } }.check()).err() is .Some(.BadParam { .. })
+        assert (try Params { objective: .Logistic, base_score: .Some(1.0) }.check()).err() is .Some(.BadParam { .. })
+    }
+}
+
+test "a model survives JSON unchanged" {
+    provide { std.tasks.PoolTasks } {
+        let x = Table.parse(GOLDEN_CSV)?
+        let y = x.take_column("y")?
+        let m = train(x, y, Params { rounds: 5 })?
+        assert Model.from_json(m.to_json())? == m
+    }
+}
+
+priv fn model_json(nodes: str) -> str {
+    let head = "{\"format\":\"bloodboost\",\"version\":1,\"objective\":\"SquaredError\",\"base_margin\":0,\"features\":[\"x\"]"
+    "$head,\"trees\":[{\"nodes\":[$nodes]}]}"
+}
+
+priv fn node_json(feature: u64, left: u64, right: u64) -> str {
+    "{\"feature\":$feature,\"threshold\":1,\"default_left\":false,\"left\":$left,\"right\":$right,\"value\":2}"
+}
+
+test "damaged model files are refused, not walked" {
+    let stop = node_json(0, 0, 0)
+    assert Model.from_json(model_json(stop))?.trees.len() == 1
+    let split = node_json(0, 1, 2)
+    assert (try Model.from_json(model_json("$split,$stop,$stop"))).is_ok()
+    let bad: Vec<str> = [
+        ""
+        "{}"
+        "not json"
+        model_json("")
+        model_json("$split,$stop")
+        model_json("${node_json(9, 1, 2)},$stop,$stop")
+        model_json("${node_json(0, 1, 0)},$stop,$stop")
+        model_json("$split,${node_json(0, 1, 2)},$stop")
+        model_json(stop).replace("\"version\":1", "\"version\":2")
+    ]
+    for text in bad { assert (try Model.from_json(text)).err() is .Some(.BadModel(_)) }
+}
+
+priv fn train_args(objective: str) -> Vec<str> {
+    ["train", "t.csv", "--label", "y", "--objective", objective.clone(), "--rounds", "30", "--out", "m.json"]
+}
+
+test "the tool trains, saves, and predicts with columns in another order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.write_text("t.csv", "a,b,y\n1,5,0\n2,5,0\n3,5,10\n4,5,10\n")?
+        std.sys.write_text("p.csv", "extra,b,a\n9,5,1\n9,5,4\n")?
+        run(cli.parse<Cli>(train_args("squarederror"))?)?
+        run(cli.parse<Cli>(["predict", "m.json", "p.csv", "--out", "o.txt"])?)?
+        let lines = std.sys.Fs.read_text("o.txt")?.trim().lines()
+        assert lines.len() == 2
+        assert std.num.parse_f32(lines[0])? < 0.5 && std.num.parse_f32(lines[1])? > 9.5
+    }
+}
+
+test "the tool refuses an unknown objective" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.write_text("t.csv", STEP_CSV)?
+        let refused = try {
+            run(cli.parse<Cli>(train_args("poisson"))?)?
+            false
+        } catch {
+            Error.BadParam { name, .. } => name == "objective",
+            _ => ?,
+        }
+        assert refused
+        assert !std.sys.Fs.exists("m.json")?
+    }
+}
+
+/// Enough rows for several blocks, with missing values and a label that needs deep trees.
+priv fn wavy(rows: u64, features: u64) -> (Table, Vec<f32>) {
+    let names: Vec<str> = []
+    let cols: Vec<Vec<f32>> = []
+    let state: u64 = 1
+    for f in 0..features {
+        names.push("f$f")
+        let col: Vec<f32> = []
+        for _ in 0..rows {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let v = (state >> 40) % 10_007
+            col.push(if v % 11 == 0 { std.f32.NAN } else { v.to_f32() })
+        }
+        cols.push(move col)
+    }
+    let y: Vec<f32> = []
+    for i in 0..rows {
+        let a = if cols[0][i].is_nan() { 3000.0 } else { cols[0][i] }
+        let b = if cols[1][i].is_nan() { 0.0 } else { cols[1][i] }
+        y.push(std.f32.sin(a / 700.0) * 4.0 + (if b > a { 2.0 } else { 0.0 }))
+    }
+    (Table { names, rows, cols }, y)
+}
+
+test "the number of threads never changes the model" {
+    let (x, y) = wavy(20_000, 6)
+    let p = Params { rounds: 4, tree: TreeParams { max_depth: 9 } }
+    provide { std.tasks.PoolTasks } {
+        let one = provide { std.tasks.Tasks.AtMost(1) } { train(x, y, p)? }
+        let three = provide { std.tasks.Tasks.AtMost(3) } { train(x, y, p)? }
+        let all = train(x, y, p)?
+        // Deep enough to split several batches of nodes.
+        assert one.trees[0].nodes.len() > 300
+        assert one == three && one == all
+        assert provide { std.tasks.Tasks.AtMost(1) } { one.predict(x) } == all.predict(x)
+    }
+}
+
+test "training's running predictions equal the finished model's" {
+    let (x, y) = wavy(20_000, 6)
+    let p = TreeParams { max_depth: 8, gamma: 2.0 }
+    provide { std.tasks.PoolTasks } {
+        let data = Binned.build(x.cols, x.rows, 256)
+        let grower = Grower.new(data)
+        let margins: Vec<f32> = Vec.filled(x.rows, 0.0)
+        let m = Model { format: "", version: 0, objective: .SquaredError, base_margin: 0.0, features: x.names.clone(), trees: [] }
+        for _ in 0..3u64 {
+            let grads = [Grad { g: margins[i] - y[i], h: 1.0 } for i in 0..x.rows]
+            m.trees.push(grower.grow(data, grads, p, mut margins))
+        }
+        assert m.predict(x) == margins
+    }
+}
+
+priv fn is_narrow(b: Bins) -> bool { b is .Narrow(_) }
+
+test "bins take one byte exactly when every slot fits" {
+    let whole: Vec<f32> = [(i % 1000).to_f32() for i in 0..2000u64]
+    let holes = whole.clone()
+    holes[7] = std.f32.NAN
+    provide { std.tasks.PoolTasks } {
+        // Slots: 256, 256 and one for missing, then 257 without missing.
+        let full = Binned.build([whole.clone()], 2000, 256)
+        assert full.cuts[0].len() == 256 && is_narrow(full.columns[0]) && is_narrow(full.blocks[0])
+        let over = Binned.build([holes.clone()], 2000, 256)
+        assert over.cuts[0].len() == 256 && !is_narrow(over.columns[0]) && !is_narrow(over.blocks[0])
+        assert is_narrow(Binned.build([holes.clone()], 2000, 255).columns[0])
+        assert !is_narrow(Binned.build([whole.clone()], 2000, 257).columns[0])
+        // One wide feature widens the block, but not the other columns.
+        let mixed = Binned.build([whole, holes], 2000, 256)
+        assert is_narrow(mixed.columns[0]) && !is_narrow(mixed.columns[1]) && !is_narrow(mixed.blocks[0])
+    }
+}
+
+test "one-byte and two-byte bins grow the same tree" {
+    // 23 features make blocks of 12 and 11, so counting in fours leaves some over.
+    let (x, y) = wavy(20_000, 23)
+    // Half the features lose their missing values, so 256 bins gives a mix of widths.
+    for f in 0..10u64 {
+        for i in 0..x.rows {
+            if x.cols[f][i].is_nan() { x.cols[f][i] = 0.0 }
+        }
+    }
+    let grads = [Grad { g: - y[i], h: 1.0 } for i in 0..x.rows]
+    let p = TreeParams { max_depth: 9 }
+    provide { std.tasks.PoolTasks } {
+        // 40 bins keep the packed layout, the others use 256 slots per feature.
+        for max_bin in [40u64, 255, 256] {
+            let small = build_bins(x.cols, x.rows, max_bin, true)
+            let large = build_bins(x.cols, x.rows, max_bin, false)
+            assert is_narrow(small.columns[0]) && !is_narrow(large.columns[0])
+            let a: Vec<f32> = Vec.filled(x.rows, 0.0)
+            let b: Vec<f32> = Vec.filled(x.rows, 0.0)
+            let left = Grower.new(small)
+            let right = Grower.new(large)
+            let tree = left.grow(small, grads, p, mut a)
+            assert tree.nodes.len() > 100
+            assert tree == right.grow(large, grads, p, mut b) && a == b
+        }
+    }
+}

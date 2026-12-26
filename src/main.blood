@@ -1,0 +1,105 @@
+namespace bloodboost
+
+/// Gradient-boosted trees for CSV files.
+@derive(cli.Command)
+@cli.Command(name: "bloodboost")
+pub enum Cli {
+    /// Train a model on a CSV file with a header row.
+    Train {
+        @cli.Command(positional: true, help: "Training CSV")
+        data: str,
+        @cli.Command(help: "Name of the label column")
+        label: str,
+        @cli.Command(help: "Where to write the model", default: "model.json")
+        out: str,
+        @cli.Command(help: "squarederror or logistic", default: "squarederror")
+        objective: str,
+        @cli.Command(help: "Number of trees", default: "100")
+        rounds: u64,
+        @cli.Command(help: "Deepest level of a tree", default: "6")
+        max_depth: u64,
+        @cli.Command(help: "Shrinks each tree's output", default: "0.3")
+        learning_rate: f64,
+        @cli.Command(help: "L2 penalty on leaf values", default: "1")
+        lambda: f64,
+        @cli.Command(help: "Smallest gain a split must have", default: "0")
+        gamma: f64,
+        @cli.Command(help: "Smallest hessian sum in a child", default: "1")
+        min_child_weight: f64,
+        @cli.Command(help: "Most bins per feature", default: "256")
+        max_bin: u64,
+        @cli.Command(help: "Starting prediction (default: the mean label)")
+        base_score: Option<f64>,
+        @cli.Command(help: "Most threads to use, 0 for all cores", default: "0")
+        threads: u64,
+    }
+    /// Predict with a trained model, one value per line.
+    Predict {
+        @cli.Command(positional: true, help: "Model file")
+        model: str,
+        @cli.Command(positional: true, help: "CSV with the model's feature columns")
+        data: str,
+        @cli.Command(help: "Where to write predictions (default: standard output)")
+        out: Option<str>,
+    }
+}
+
+/// Runs one command. What it prints for the user goes to standard error, predictions to standard output.
+pub fn run(c: Cli) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError, std.Malformed } {
+    match c {
+        .Train { data, label, out, objective, rounds, max_depth, learning_rate, lambda, gamma, min_child_weight, max_bin, base_score, threads } => {
+            let obj: Objective = if objective == "squarederror" {
+                .SquaredError
+            } else if objective == "logistic" {
+                .Logistic
+            } else {
+                fail Error.BadParam { name: "objective", why: "must be squarederror or logistic" }
+            }
+            let p = Params {
+                objective: obj
+                rounds
+                max_bin
+                base_score
+                tree: TreeParams { max_depth, learning_rate, reg_lambda: lambda, gamma, min_child_weight }
+            }
+            p.check()?
+            let x = Table.parse(std.sys.Fs.read(data)?)?
+            let y = x.take_column(label)?
+            let start = std.perf.now_ns()
+            let m = provide { std.tasks.Tasks.AtMost(threads) } { train(x, y, p)? }
+            let ms = (std.perf.now_ns() - start) / 1_000_000
+            std.sys.write_text(out, m.to_json())?
+            let (name, value) = obj.metric(m.predict(x), y)
+            std.sys.Stdio.eprintln("trained ${m.trees.len()} trees on ${x.rows} rows, ${x.cols.len()} features in $ms ms; train $name $value")
+            std.sys.Stdio.eprintln("wrote $out")
+        }
+        .Predict { model, data, out } => {
+            let m = Model.from_json(std.sys.Fs.read_text(model)?)?
+            let x = Table.parse(std.sys.Fs.read(data)?)?
+            x.select(m.features)?
+            let text: str = ""
+            for v in m.predict(x) { text.push("$v\n") }
+            match out {
+                .Some(path) => std.sys.write_text(path, text)?
+                .None => std.sys.Stdio.write_out(text)?
+            }
+        }
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodboost: $why")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let command = cli.parse<Cli>(std.os.args()) catch { u => return cli.report(u) }
+    try {
+        provide { std.tasks.PoolTasks } { run(command)? }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => complain("$path: $kind"),
+        std.Malformed { .. } => complain("the file is not valid UTF-8 text"),
+        e => complain(e.message()),
+    }
+}

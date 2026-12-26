@@ -1,0 +1,5 @@
+.blood/
+/bin/
+/parity/.venv/
+/parity/work/
+__pycache__/
